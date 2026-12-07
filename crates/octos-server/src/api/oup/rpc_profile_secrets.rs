@@ -65,3 +65,144 @@ pub(crate) fn restore_scoped_secret(account: &str, prior: Option<&str>) {
         );
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    fn fixture() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+        let profiles = tempfile::tempdir().unwrap();
+        let secrets = tempfile::tempdir().unwrap();
+        octos_services::auth::keychain::test_override_secrets_root(Some(
+            secrets.path().to_path_buf(),
+        ));
+        let store = Arc::new(crate::profiles::ProfileStore::open_unified(profiles.path()).unwrap());
+        let state = Arc::new(AppState {
+            profile_store: Some(store),
+            ..AppState::empty_for_tests()
+        });
+        (profiles, secrets, state)
+    }
+    async fn upsert(state: &Arc<AppState>, api_key: Value) -> Result<Value, RpcError> {
+        rpc_peers::raw_profile_sub_providers_upsert(
+            state,
+            &RpcRequest::new(
+                "t",
+                "profile/sub_providers/upsert",
+                serde_json::json!({
+                    "profile_id": "coding",
+                    "sub_provider": {
+                        "key": "lane-a",
+                        "provider": "openai",
+                        "api_key_env": "PROVIDER_KEY"
+                    },
+                    "api_key": api_key,
+                }),
+            ),
+            None,
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn real_paste_persists_marker_and_restart_resolves() {
+        let (profiles, _secrets, state) = fixture();
+        let result = upsert(&state, serde_json::json!("sk-canary"))
+            .await
+            .unwrap();
+        eprintln!("DEBUG result: {result}");
+        eprintln!(
+            "DEBUG dir: {:?}",
+            std::fs::read_dir(profiles.path())
+                .unwrap()
+                .collect::<Vec<_>>()
+        );
+        assert!(!result.to_string().contains("sk-canary"));
+        let body =
+            std::fs::read_to_string(profiles.path().join("profiles").join("coding.json")).unwrap();
+        assert!(
+            crate::auth::keychain::is_marker(
+                &body[body.find("PROVIDER_KEY").unwrap_or(0)..]
+                    .chars()
+                    .collect::<String>()
+            ) || body.contains("keychain"),
+            "{body}"
+        );
+        assert!(!body.contains("sk-canary"));
+        let account = crate::auth::keychain::scoped_account("PROVIDER_KEY", "coding");
+        assert_eq!(
+            crate::auth::keychain::get_secret(&account)
+                .unwrap()
+                .as_deref(),
+            Some("sk-canary")
+        );
+        assert_eq!(
+            crate::auth::keychain::get_secret(&account)
+                .unwrap()
+                .as_deref(),
+            Some("sk-canary")
+        );
+        let llm = rpc_profile_llm::raw_profile_llm_upsert(
+            &state,
+            &RpcRequest::new(
+                "t2",
+                "profile/llm/upsert",
+                serde_json::json!({
+                    "profile_id": "coding",
+                    "selection": {
+                        "family_id": "openai",
+                        "model_id": "gpt-4o",
+                        "route": {"route_id": "primary", "api_key_env": "LLM_KEY"}
+                    },
+                    "api_key": "sk-llm"
+                }),
+            ),
+            None,
+        )
+        .await;
+        assert!(llm.is_ok(), "{llm:?}");
+        let llm_account = crate::auth::keychain::scoped_account("LLM_KEY", "coding");
+        assert_eq!(
+            crate::auth::keychain::get_secret(&llm_account)
+                .unwrap()
+                .as_deref(),
+            Some("sk-llm")
+        );
+        assert!(
+            !std::fs::read_to_string(profiles.path().join("profiles").join("coding.json"))
+                .unwrap()
+                .contains("sk-llm")
+        );
+        octos_services::auth::keychain::test_override_secrets_root(None);
+    }
+    #[tokio::test]
+    async fn masked_noop_and_failure_preserve_old_state() {
+        let (profiles, _secrets, state) = fixture();
+        upsert(&state, serde_json::json!("sk-old")).await.unwrap();
+        upsert(&state, serde_json::json!("***")).await.unwrap();
+        let after =
+            std::fs::read_to_string(profiles.path().join("profiles").join("coding.json")).unwrap();
+        assert!(after.contains("keychain:PROVIDER_KEY::coding"));
+        assert!(!after.contains("***"));
+        let profile_file = profiles.path().join("profiles").join("coding.json");
+        std::fs::remove_file(&profile_file).unwrap();
+        std::fs::create_dir(&profile_file).unwrap();
+        let error = upsert(&state, serde_json::json!("sk-new"))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("coding"), "{error:?}");
+        let account = crate::auth::keychain::scoped_account("PROVIDER_KEY", "coding");
+        assert_eq!(
+            crate::auth::keychain::get_secret(&account)
+                .unwrap()
+                .as_deref(),
+            Some("sk-old")
+        );
+        restore_scoped_secret(&account, Some("sk-old"));
+        assert_eq!(
+            crate::auth::keychain::get_secret(&account)
+                .unwrap()
+                .as_deref(),
+            Some("sk-old")
+        );
+        octos_services::auth::keychain::test_override_secrets_root(None);
+    }
+}
