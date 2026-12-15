@@ -74,7 +74,8 @@ impl HttpProvider {
             let model: Arc<str> = model.into();
             let api_key: Option<Arc<str>> = api_key.map(Into::into);
             let oasp =
-                crate::oasp::OaspProvider::new(endpoint.clone(), api_key.clone(), model.clone());
+                crate::oasp::OaspProvider::new(endpoint.clone(), api_key.clone(), model.clone())
+                    .with_env_overrides();
             return Ok(Self {
                 client,
                 protocol,

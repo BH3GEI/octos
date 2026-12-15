@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use octos_kernel::{Budget, Failure, Output, Recover, Tools};
 pub use octos_kernel::{TurnError, TurnEvent, TurnResult};
 use octos_llm::{
-    Effort, Error, LlmProvider, Message, Options, StopReason, ToolCall, ToolSpec, Usage,
+    Block, Effort, Error, LlmProvider, Message, Options, Role, StopReason, ToolCall, ToolSpec,
+    Usage,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -572,8 +573,10 @@ impl octos_kernel::Hook for Policy<'_> {
         if !state.recovered_context && error.context_overflow() {
             state.recovered_context = true;
             let tokens_before = context::estimate(history);
+            let stripped = strip_historical_reasoning(history);
             let half = (state.budget / 2).max(512);
-            if context::compact(history, &mut state.task, half, half) {
+            let trimmed = context::compact(history, &mut state.task, half, half);
+            if stripped || trimmed {
                 self.host
                     .event(compacted("trim", tokens_before, history, Usage::default()));
                 return Recover::Retry;
@@ -671,6 +674,26 @@ impl octos_kernel::Hook for Policy<'_> {
     }
 }
 
+fn strip_historical_reasoning(history: &mut [Message]) -> bool {
+    let Some(latest) = history
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+    else {
+        return false;
+    };
+    let mut stripped = false;
+    for message in &mut history[..latest] {
+        if message.role == Role::Assistant {
+            let before = message.blocks.len();
+            message
+                .blocks
+                .retain(|block| !matches!(block, Block::Reasoning { .. }));
+            stripped |= message.blocks.len() != before;
+        }
+    }
+    stripped
+}
+
 fn compacted(
     how: &'static str,
     tokens_before: usize,
@@ -750,7 +773,7 @@ fn repeated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octos_llm::{Block, Event, Request};
+    use octos_llm::{Event, Request};
 
     #[test]
     fn repeated_tool_arguments_receive_feedback_then_stop() {

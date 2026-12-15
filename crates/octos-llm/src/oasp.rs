@@ -193,6 +193,12 @@ pub fn map_rpc_error(code: i64, message: &str) -> Error {
         OASP_CODE_DEADLINE_MISSED => 408,
         OASP_CODE_PREEMPTED_UNRECOVERABLE => 503,
         OASP_CODE_PERMISSION_DENIED => 401,
+        -32602 if Error::is_context_overflow_message(message) || lower.contains("too large") => {
+            return Error::Http {
+                status: 400,
+                message: prefix_overflow(message),
+            };
+        }
         OASP_CODE_CONSTRAINT_INVALID | -32602 => 400,
         _ if Error::is_context_overflow_message(message) || lower.contains("too large") => {
             return Error::Http {
@@ -775,6 +781,10 @@ pub struct OaspProvider {
     endpoint: Url,
     api_key: Option<Arc<str>>,
     model: Arc<str>,
+    default_class: &'static str,
+    default_priority: Option<u8>,
+    default_seed: Option<i64>,
+    temperature_override: Option<f32>,
     link: AsyncMutex<Option<Arc<Link>>>,
     held: Mutex<HashMap<String, Held>>,
 }
@@ -785,9 +795,59 @@ impl OaspProvider {
             endpoint,
             api_key,
             model,
+            default_class: "agent",
+            default_priority: None,
+            default_seed: None,
+            temperature_override: None,
             link: AsyncMutex::default(),
             held: Mutex::default(),
         }
+    }
+
+    pub(crate) fn with_env_overrides(self) -> Self {
+        self.with_env_overrides_from(|name| std::env::var(name).ok())
+    }
+
+    fn with_env_overrides_from(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(seed) = var("OASP_SEED").and_then(|v| v.trim().parse::<i64>().ok()) {
+            self.default_seed = Some(seed);
+        }
+        if let Some(temperature) = var("OASP_TEMPERATURE")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|temperature| temperature.is_finite() && *temperature >= 0.0)
+        {
+            self.temperature_override = Some(temperature);
+        }
+        if let Some(class) = var("OASP_SCHEDULE_CLASS") {
+            self.default_class = match class.trim().to_ascii_lowercase().as_str() {
+                "control" => "control",
+                "interactive" => "interactive",
+                "agent" => "agent",
+                "batch" => "batch",
+                "background" => "background",
+                _ => self.default_class,
+            };
+        }
+        if let Some(priority) = var("OASP_PRIORITY").and_then(|v| v.trim().parse::<u8>().ok()) {
+            self.default_priority = Some(priority);
+        }
+        self
+    }
+
+    fn build_submit_params(&self, request: &Request) -> Value {
+        let mut params = build_submit_params(&self.model, request);
+        if let Some(temperature) = self.temperature_override {
+            params["generation"]["temperature"] = json!(temperature);
+        }
+        if let Some(seed) = self.default_seed {
+            params["generation"]["seed"] = json!(seed);
+        }
+        let mut schedule = json!({"class": self.default_class});
+        if let Some(priority) = self.default_priority {
+            schedule["priority"] = json!(priority);
+        }
+        params["schedule"] = schedule;
+        params
     }
 
     /// The connection, opened again when the last one has closed.
@@ -862,7 +922,7 @@ impl OaspProvider {
     ) -> Result<(), (Error, bool)> {
         let before = |error| (error, false);
         let mut link = self.link().await.map_err(before)?;
-        let mut params = build_submit_params(&self.model, request);
+        let mut params = self.build_submit_params(request);
         if let Some((server, known)) = &reuse {
             let mut delta = Vec::new();
             for message in &request.messages[*known..] {
@@ -1291,6 +1351,37 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn env_overrides_are_sent_in_task_submit() {
+        let (endpoint, calls) = serve_endpoint(answering()).await;
+        let provider = OaspProvider::new(endpoint, None, Arc::from("qwen4"))
+            .with_env_overrides_from(|name| {
+                Some(
+                    match name {
+                        "OASP_SEED" => "777",
+                        "OASP_PRIORITY" => "210",
+                        "OASP_SCHEDULE_CLASS" => "interactive",
+                        "OASP_TEMPERATURE" => "0.65",
+                        _ => return None,
+                    }
+                    .to_string(),
+                )
+            });
+        let mut request = ask(None, &[(USER, "one")]);
+        request.options.temperature = Some(0.2);
+        let (tx, _rx) = mpsc::channel(16);
+        provider.attempt(&request, &tx).await.unwrap();
+
+        let submits = called(&calls, "task.submit");
+        assert_eq!(submits.len(), 1);
+        let params = &submits[0].1;
+        assert_eq!(params["generation"]["seed"], 777);
+        assert!((params["generation"]["temperature"].as_f64().unwrap() - 0.65).abs() < 1e-6);
+        assert_eq!(params["schedule"]["class"], "interactive");
+        assert_eq!(params["schedule"]["priority"], 210);
+        assert!(params.get("group_id").is_none());
+    }
+
     /// What a scripted server does about a call.
     enum Do {
         Send(Value),
@@ -1324,9 +1415,9 @@ mod tests {
 
     /// A server that greets, records every call with the number of the
     /// connection it came on, and answers the rest as `script` says.
-    async fn serve(
+    async fn serve_endpoint(
         script: impl Fn(usize, &Value) -> Vec<Do> + Send + Sync + 'static,
-    ) -> (HttpProvider, Calls) {
+    ) -> (Url, Calls) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = Calls::default();
@@ -1367,8 +1458,15 @@ mod tests {
                 });
             }
         });
-        let provider =
-            HttpProvider::new(Protocol::Oasp, &format!("http://{address}"), None, "qwen4");
+        let endpoint = normalize_ws_url(&format!("http://{address}")).unwrap();
+        (endpoint, calls)
+    }
+
+    async fn serve(
+        script: impl Fn(usize, &Value) -> Vec<Do> + Send + Sync + 'static,
+    ) -> (HttpProvider, Calls) {
+        let (endpoint, calls) = serve_endpoint(script).await;
+        let provider = HttpProvider::new(Protocol::Oasp, endpoint.as_str(), None, "qwen4");
         (provider.unwrap(), calls)
     }
 
