@@ -1217,6 +1217,14 @@ mod tests {
         let e1 = map_rpc_error(OASP_CODE_CONTEXT_LENGTH_EXCEEDED, "too many tokens");
         assert!(e1.context_overflow() && !e1.is_retryable());
         assert!(map_rpc_error(OASP_CODE_CONTEXT_WINDOW_EXCEEDED, "window full").context_overflow());
+        let message = "Prompt has 110496 tokens, which exceeds max_model_len=110464";
+        let invalid_params = map_rpc_error(-32602, message);
+        assert!(invalid_params.context_overflow());
+        assert!(matches!(
+            invalid_params,
+            Error::Http { status: 400, message: ref actual } if actual == message
+        ));
+        assert!(!map_rpc_error(-32602, "unknown ctx").context_overflow());
         assert!(
             classify_terminal_error(
                 &json!({"type": "task.failed", "message": "DeepSeek payload_too_large"})

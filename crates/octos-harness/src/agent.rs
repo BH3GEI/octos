@@ -1068,6 +1068,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_overflow_strips_older_reasoning_before_retry() {
+        struct OverflowOnce(Mutex<Vec<Request>>);
+
+        impl LlmProvider for OverflowOnce {
+            fn stream(
+                &self,
+                request: Request,
+            ) -> futures::stream::BoxStream<'static, Result<Event, octos_llm::Error>> {
+                let attempt = {
+                    let mut requests = self.0.lock().unwrap();
+                    requests.push(request);
+                    requests.len()
+                };
+                let event = if attempt == 1 {
+                    Err(Error::Http {
+                        status: 400,
+                        message: "context_length_exceeded".into(),
+                    })
+                } else {
+                    Ok(Event::Done {
+                        reason: StopReason::EndTurn,
+                        blocks: vec![Block::Text {
+                            text: "recovered".into(),
+                        }],
+                    })
+                };
+                Box::pin(futures::stream::iter(vec![event]))
+            }
+        }
+
+        let assistant = |reasoning: &str, text: &str| Message {
+            role: octos_llm::Role::Assistant,
+            blocks: vec![
+                Block::Reasoning {
+                    text: reasoning.into(),
+                    signature: None,
+                },
+                Block::Text { text: text.into() },
+            ],
+        };
+        let history = vec![
+            Message::text(octos_llm::Role::User, "original task"),
+            assistant("old reasoning 1", "visible answer 1"),
+            Message::text(octos_llm::Role::User, "middle question"),
+            assistant("old reasoning 2", "visible answer 2"),
+            Message::text(octos_llm::Role::User, "latest question"),
+            assistant("latest reasoning", "latest visible answer"),
+        ];
+        let provider = Arc::new(OverflowOnce(Mutex::new(Vec::new())));
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path()).unwrap().with_history(history);
+        let cancel = CancellationToken::new();
+        let result = Agent::new(provider.clone(), AgentConfig::default())
+            .turn(&mut session, "continue", &(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.text, "recovered");
+
+        let requests = provider.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let retried = &requests[1].messages;
+        let reasoning: Vec<&str> = retried
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                Block::Reasoning { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, ["latest reasoning"]);
+        assert!(retried.iter().any(|message| {
+            message
+                .blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text { text } if text == "visible answer 1"))
+        }));
+        assert!(retried.iter().any(|message| {
+            message
+                .blocks
+                .iter()
+                .any(|block| matches!(block, Block::Text { text } if text == "visible answer 2"))
+        }));
+    }
+
+    #[tokio::test]
     async fn max_tokens_recovery_resets_after_normal_reply_and_stops_on_consecutive_truncation() {
         struct ReplyScript {
             replies: Mutex<VecDeque<(StopReason, Vec<Block>)>>,
