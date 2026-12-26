@@ -99,3 +99,26 @@ OCTOS_API_KEY="${GAAC_API_KEY:?}" docker compose --profile chat run --rm octos-c
 ```
 
 The server service publishes port 8080 by default. Review the host port binding and administrator settings before starting `docker compose up -d octos-serve`. Use `docker compose logs octos-serve` for startup diagnostics and treat those logs as sensitive.
+
+### Upgrade an existing data volume
+
+Older images may have written files as root. The current image uses UID and GID 1000. Stop all writers and back up the volume before changing ownership. From the original Compose project, check the mount at `/home/octos/.octos` against the backup. Use the same project name and Compose files for both commands. Check the existing container first, then run the ownership change only after confirming the volume name. If the mount is missing or points to an unexpected volume, resolve that discrepancy first.
+
+```bash
+docker inspect --format '{{range .Mounts}}{{println .Destination .Name}}{{end}}' \
+  "$(docker compose ps --all --quiet octos-serve)"
+docker compose run --rm --no-deps --user 0:0 --entrypoint chown \
+  octos-serve -R 1000:1000 /home/octos/.octos
+```
+
+Compose normally prefixes the volume name with the project name. Mounting a literal `octos-data` with a separate `docker run` can create an empty volume.
+
+## Reverse proxies
+
+In multi-user mode, configure the trusted proxy to overwrite incoming `X-Forwarded-Host` and `X-Forwarded-Proto` with the external host and scheme. Restrict direct access to the upstream. Octos uses the first forwarded host when present and otherwise uses `Host`. The loopback exception for browser origins requires a loopback request host. Use `OCTOS_CORS_ORIGINS` for explicit exceptions. See [origin handling](../crates/octos-server/src/auth.rs).
+
+## Chat completion limits
+
+For OpenAI Chat streams, Octos waits up to 15 seconds after the finish reason for final usage or `[DONE]`. Set `OCTOS_CHAT_TAIL_TIMEOUT_SECS` in the Octos process to an integer from 1 through 300. Missing, invalid and out-of-range values use 15 seconds. For Compose deployments, add the variable to the target service's `environment` section.
+
+For context windows below 32,768 tokens, the harness limits requested output to at most half the window, including retries after truncation. System instructions and tool definitions can reduce that limit further. A smaller configured output limit still applies to the initial request.
