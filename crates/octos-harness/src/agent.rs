@@ -27,7 +27,7 @@ Read only the relevant files and symbols needed to understand the task—batchin
 Prefer targeted edits for existing code; batch related edits together (via `edit_file` `edits`, a multi-file `apply_patch`, or multiple edit calls in one turn) and include the targeted build or test call in the same turn when practical—check that every edit succeeded before relying on a passing test. \
 Run targeted builds or tests for affected packages first; when a check fails, diagnose the root cause and fix every reported defect before re-running. \
 If external network or registry access is unavailable, do not retry it—solve the task locally. \
-Before finishing, verify the requested interfaces, edge cases, and relevant tests pass, then report concisely what changed and what you verified.";
+Before finishing, verify requested interfaces, edge cases, and relevant tests using fresh outputs and available references. For optimization tasks, check correctness, compare against the baseline on identical inputs, and profile bottlenecks until the target is met or gains stall. Report changes and checks briefly.";
 
 /// Assemble the deterministic, prefix-cache-stable system prompt sent to the model.
 ///
